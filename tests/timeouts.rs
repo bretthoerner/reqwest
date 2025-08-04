@@ -5,6 +5,8 @@ use support::server;
 
 use std::time::Duration;
 
+use http_body_util::BodyExt;
+
 #[tokio::test]
 async fn client_timeout() {
     let _ = env_logger::try_init();
@@ -277,6 +279,52 @@ async fn read_timeout_allows_slow_response_body() {
     let body = res.text().await.expect("body text");
 
     assert_eq!(body, "012");
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn read_timeout_allows_slow_request_body() {
+    let _ = env_logger::try_init();
+
+    let server = server::http(move |req| {
+        async move {
+            // server responds immediately when request body is received
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let body_str = std::str::from_utf8(&body).unwrap();
+            assert_eq!(body_str, "012");
+            http::Response::new("success".into())
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .read_timeout(Duration::from_millis(200))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // create a slow request body stream that sends chunks over 400ms total
+    let slow_body = futures_util::stream::unfold(0, |state| async move {
+        if state < 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(state.to_string()),
+                state + 1,
+            ))
+        } else {
+            None
+        }
+    });
+
+    let url = format!("http://{}/slow-request", server.addr());
+    let res = client
+        .post(&url)
+        .body(reqwest::Body::wrap_stream(slow_body))
+        .send()
+        .await
+        .expect("Failed to send request");
+
+    let body = res.text().await.expect("body text");
+    assert_eq!(body, "success");
 }
 
 /// Tests that internal client future cancels when the oneshot channel
